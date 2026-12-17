@@ -1,0 +1,101 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function hasProfile(uid) {
+      return exists(/databases/$(database)/documents/users/$(uid));
+    }
+    function isMember(members) {
+      return signedIn() && request.auth.uid in members;
+    }
+    function validText(value, low, high) {
+      return value is string && value.size() >= low && value.size() <= high;
+    }
+    function validPost(p) {
+      return p.keys().hasAll(['authorId','title','description','subject','category','type','status','createdAt','updatedAt'])
+        && p.keys().hasOnly(['authorId','title','description','subject','category','type','status','createdAt','updatedAt'])
+        && p.authorId is string
+        && validText(p.title,5,100)
+        && validText(p.description,10,1500)
+        && validText(p.subject,0,70)
+        && p.category in ['study','notes','team','work']
+        && p.type in ['request','offer']
+        && p.status in ['active','closed']
+        && p.createdAt is timestamp
+        && p.updatedAt == request.time;
+    }
+    match /users/{uid} {
+      // Публичный профиль содержит только имя, не email и не пароль.
+      allow read: if true;
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasAll(['name'])
+        && request.resource.data.keys().hasOnly(['name'])
+        && validText(request.resource.data.name,2,70);
+    }
+    match /posts/{postId} {
+      allow read: if true;
+      allow create: if signedIn() && hasProfile(request.auth.uid)
+        && validPost(request.resource.data)
+        && request.resource.data.authorId == request.auth.uid
+        && request.resource.data.status == 'active'
+        && request.resource.data.createdAt == request.time;
+      allow update: if signedIn() && resource.data.authorId == request.auth.uid
+        && validPost(request.resource.data)
+        && request.resource.data.authorId == resource.data.authorId
+        && request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if signedIn() && resource.data.authorId == request.auth.uid;
+    }
+    match /reviews/{reviewId} {
+      allow read: if true;
+      function validReview(r) {
+        return signedIn() && hasProfile(request.auth.uid)
+          && r.keys().hasAll(['targetId','reviewerId','rating','comment','updatedAt'])
+          && r.keys().hasOnly(['targetId','reviewerId','rating','comment','updatedAt'])
+          && r.targetId is string && r.reviewerId == request.auth.uid
+          && r.targetId != request.auth.uid && hasProfile(r.targetId)
+          && reviewId == r.targetId + '__' + request.auth.uid
+          && r.rating is int && r.rating >= 1 && r.rating <= 5
+          && validText(r.comment,0,300) && r.updatedAt == request.time;
+      }
+      allow create: if validReview(request.resource.data);
+      allow update: if validReview(request.resource.data)
+        && resource.data.reviewerId == request.auth.uid
+        && request.resource.data.targetId == resource.data.targetId;
+      allow delete: if signedIn() && resource.data.reviewerId == request.auth.uid;
+    }
+    match /conversations/{cid} {
+      function post(p) {
+        return get(/databases/$(database)/documents/posts/$(p)).data;
+      }
+      function validConversation(c) {
+        return signedIn() && hasProfile(request.auth.uid)
+          && c.keys().hasAll(['members','postId','topic'])
+          && c.keys().hasOnly(['members','postId','topic'])
+          && c.postId is string && c.members is list && c.members.size() == 2
+          && c.members[1] == request.auth.uid && c.members[0] != request.auth.uid
+          && cid == c.postId + '__' + request.auth.uid
+          && post(c.postId).authorId == c.members[0]
+          && post(c.postId).status == 'active'
+          && post(c.postId).title == c.topic;
+      }
+      allow read: if isMember(resource.data.members);
+      allow create: if validConversation(request.resource.data);
+      // Идемпотентное повторное открытие того же диалога.
+      allow update: if isMember(resource.data.members)
+        && request.resource.data == resource.data;
+      match /messages/{messageId} {
+        function canAccess() {
+          return isMember(get(/databases/$(database)/documents/conversations/$(cid)).data.members);
+        }
+        allow read: if canAccess();
+        allow create: if canAccess()
+          && request.resource.data.keys().hasAll(['senderId','text','createdAt'])
+          && request.resource.data.keys().hasOnly(['senderId','text','createdAt'])
+          && request.resource.data.senderId == request.auth.uid
+          && validText(request.resource.data.text,1,2000)
+          && request.resource.data.createdAt == request.time;
+      }
+    }
+    // Остальные операции запрещены по умолчанию.
+  }
+}
